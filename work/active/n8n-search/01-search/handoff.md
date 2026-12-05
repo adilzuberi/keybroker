@@ -1,0 +1,7 @@
+# Handoff
+
+Prepared `internal/n8nsearch`, an unintegrated fixed-host fixed-tool search adapter with caller-authority, credential and audit interfaces. No credentials were issued or used, no service changed, and this is not an end-to-end implementation. The actual broker has no per-harness action or OAuth custody. Ai1's Mastra process and the normal host user share UID 1000; socket peer UID alone does not distinguish them. Implement separate verified identity and bind each call to the actual Factory owner/private session; then add protected broker OAuth custody/refresh and a real audit sink before live registration or use. Review the exact candidate independently.
+
+Synthetic checks used the existing ai1 `golang:1.27.3` image with networking disabled and CPU, memory and process limits. The fixed operation and response filter, no-call denial/audit failure, and redirect refusal passed; `go vet` was run in the same container. These checks do not prove the real n8n protocol, grant scope, identity, live custody or runtime isolation. Workflow names are untrusted metadata and may require additional redaction before use by a model.
+
+The n8n MCP endpoint advertises OAuth `workflow:read`; the real Factory container fetched its HTTPS metadata successfully. The protocol and exact read grant have not yet been exercised with a dedicated token. Avoid the separate non-compliant direct-token research branch; the broker must own the grant.

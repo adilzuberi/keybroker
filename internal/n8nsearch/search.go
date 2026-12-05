@@ -1,0 +1,190 @@
+// Package n8nsearch implements a narrowly scoped, not-yet-wired broker adapter.
+package n8nsearch
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const endpoint = "https://n8n.adilzuberi.com/mcp-server/http"
+const maxBody = 256 << 10
+
+var sessionPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,256}$`)
+
+// Authority must authenticate the worker and current private session outside
+// model-controlled arguments. The public Keybroker alpha does not provide it.
+type Authority interface{ Authorize(context.Context) bool }
+
+// Credentials belongs inside the trusted broker. It must own OAuth, expiry,
+// refresh, revocation and custody; never implement it using model arguments.
+type Credentials interface {
+	AccessToken(context.Context) (string, error)
+}
+type Audit interface {
+	Record(context.Context, string, bool) error
+}
+
+type Workflow struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
+}
+
+type Searcher struct {
+	authority   Authority
+	credentials Credentials
+	audit       Audit
+	client      *http.Client
+}
+
+// New fixes the upstream destination and rejects all redirects.
+func New(authority Authority, credentials Credentials, audit Audit) (*Searcher, error) {
+	return newWithTransport(authority, credentials, audit, nil)
+}
+func newWithTransport(authority Authority, credentials Credentials, audit Audit, transport http.RoundTripper) (*Searcher, error) {
+	if authority == nil || credentials == nil || audit == nil {
+		return nil, errors.New("authority, credentials and audit required")
+	}
+	return &Searcher{authority, credentials, audit, &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+func (s *Searcher) Search(ctx context.Context, query string, limit int) ([]Workflow, error) {
+	if err := s.audit.Record(ctx, "n8n.workflow.search", false); err != nil {
+		return nil, errors.New("audit unavailable")
+	}
+	if !s.authority.Authorize(ctx) {
+		return nil, errors.New("caller denied")
+	}
+	query = strings.TrimSpace(query)
+	if query == "" || len(query) > 128 || strings.IndexFunc(query, unicode.IsControl) >= 0 || limit < 1 || limit > 10 {
+		return nil, errors.New("invalid search")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	token, err := s.credentials.AccessToken(ctx)
+	if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
+		return nil, errors.New("n8n authorisation unavailable")
+	}
+	initial, session, err := s.rpc(ctx, token, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "mastra-n8n-search", "version": "1.0"}}})
+	if err != nil || initial.Error != nil || len(initial.Result) == 0 {
+		return nil, errors.New("n8n handshake failed")
+	}
+	if _, _, err = s.rpc(ctx, token, session, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
+		return nil, errors.New("n8n handshake failed")
+	}
+	result, _, err := s.rpc(ctx, token, session, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "search_workflows", "arguments": map[string]any{"query": query, "limit": limit}}})
+	if err != nil || result.Error != nil {
+		return nil, errors.New("n8n search failed")
+	}
+	var payload struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(result.Result, &payload) != nil || payload.IsError || len(payload.Content) != 1 || payload.Content[0].Type != "text" {
+		return nil, errors.New("invalid n8n response")
+	}
+	var data struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Name   string `json:"name"`
+			Active *bool  `json:"active"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(payload.Content[0].Text), &data) != nil || len(data.Data) > limit {
+		return nil, errors.New("invalid n8n response")
+	}
+	workflows := make([]Workflow, 0, len(data.Data))
+	for _, item := range data.Data {
+		if item.ID == "" || len(item.ID) > 128 || item.Name == "" || len(item.Name) > 256 || item.Active == nil || strings.IndexFunc(item.ID+item.Name, unicode.IsControl) >= 0 {
+			return nil, errors.New("invalid n8n response")
+		}
+		workflows = append(workflows, Workflow{item.ID, item.Name, *item.Active})
+	}
+	if err := s.audit.Record(ctx, "n8n.workflow.search", true); err != nil {
+		return nil, errors.New("audit unavailable")
+	}
+	return workflows, nil
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      *int            `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+}
+
+func (s *Searcher) rpc(ctx context.Context, token, session string, message any) (rpcResponse, string, error) {
+	body, err := json.Marshal(message)
+	if err != nil {
+		return rpcResponse{}, "", errors.New("invalid request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return rpcResponse{}, "", errors.New("invalid request")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if session != "" {
+		req.Header.Set("Mcp-Session-Id", session)
+	}
+	response, err := s.client.Do(req)
+	if err != nil {
+		return rpcResponse{}, "", errors.New("upstream unavailable")
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusAccepted && messageIsNotification(message) {
+		return rpcResponse{}, session, nil
+	}
+	if response.StatusCode != http.StatusOK {
+		return rpcResponse{}, "", errors.New("upstream refused request")
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
+	if err != nil || len(data) > maxBody {
+		return rpcResponse{}, "", errors.New("invalid upstream response")
+	}
+	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+		var found string
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "data:") {
+				if found != "" {
+					return rpcResponse{}, "", errors.New("multiple events")
+				}
+				found = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			}
+		}
+		data = []byte(found)
+	}
+	var result rpcResponse
+	if json.Unmarshal(data, &result) != nil {
+		return rpcResponse{}, "", errors.New("invalid upstream response")
+	}
+	request := message.(map[string]any)
+	if requestID, ok := request["id"].(int); !ok || result.JSONRPC != "2.0" || result.ID == nil || *result.ID != requestID {
+		return rpcResponse{}, "", errors.New("invalid upstream response")
+	}
+	newSession := response.Header.Get("Mcp-Session-Id")
+	if newSession != "" && !sessionPattern.MatchString(newSession) {
+		return rpcResponse{}, "", errors.New("invalid upstream session")
+	}
+	if newSession == "" {
+		newSession = session
+	}
+	return result, newSession, nil
+}
+func messageIsNotification(message any) bool {
+	value, ok := message.(map[string]any)
+	return ok && fmt.Sprint(value["method"]) == "notifications/initialized"
+}
