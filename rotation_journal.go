@@ -49,9 +49,18 @@ type RotationJournal struct {
 	target [32]byte
 }
 
-// OpenRotationJournal requires a pre-existing, owner-only directory. This is
-// a same-operating-system-user boundary only, not a harness identity boundary.
+// InitRotationJournal is explicit first-time provisioning. It must only be
+// invoked by a separately authorised operator, never as recovery from absence.
+func InitRotationJournal(path string, public ed25519.PublicKey, target [32]byte) (*RotationJournal, error) {
+	return openRotationJournal(path, public, target, true)
+}
+
+// OpenRotationJournal reopens existing state only; it never creates it. File
+// ownership is a same-UID boundary, not a trusted harness or human identity.
 func OpenRotationJournal(path string, public ed25519.PublicKey, target [32]byte) (*RotationJournal, error) {
+	return openRotationJournal(path, public, target, false)
+}
+func openRotationJournal(path string, public ed25519.PublicKey, target [32]byte, initialise bool) (*RotationJournal, error) {
 	if len(public) != ed25519.PublicKeySize || target == ([32]byte{}) {
 		return nil, errors.New("trusted configuration rejected")
 	}
@@ -61,7 +70,11 @@ func OpenRotationJournal(path string, public ed25519.PublicKey, target [32]byte)
 	if err := protectedDirectory(filepath.Dir(path)); err != nil {
 		return nil, errors.New("journal directory rejected")
 	}
-	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
+	flags := syscall.O_RDWR | syscall.O_CLOEXEC | syscall.O_NOFOLLOW
+	if initialise {
+		flags |= syscall.O_CREAT | syscall.O_EXCL
+	}
+	fd, err := syscall.Open(path, flags, 0600)
 	if err != nil {
 		return nil, errors.New("journal open rejected")
 	}
@@ -113,24 +126,27 @@ func (j *RotationJournal) consumeGrantAt(g RotationGrant, now time.Time) error {
 	if j == nil || !rotationOperationID.MatchString(g.Operation) || g.Target != j.target || g.NotBefore < 0 || g.Expires <= g.NotBefore || g.Expires-g.NotBefore > 300 || now.Unix() < g.NotBefore || now.Unix() >= g.Expires || !ed25519.Verify(j.public, g.SigningMessage(), g.Signature) {
 		return errors.New("grant rejected")
 	}
-	return j.record(g.Operation, j.target, "grant-consumed", g.NotBefore, g.Expires, now)
+	return j.record(g.Operation, j.target, "grant-consumed", g.NotBefore, g.Expires, now, nil)
 }
 
 // BeginRotation writes and syncs the irreversible intent exactly once. An
 // unknown outcome after this call must never be treated as permission to call
 // rotation again; it requires separately implemented trusted reconciliation.
 func (j *RotationJournal) BeginRotation(operation string) error {
-	return j.beginRotationAt(operation, time.Now())
+	return j.beginRotationWithClock(operation, time.Now)
 }
 
 func (j *RotationJournal) beginRotationAt(operation string, now time.Time) error {
-	if j == nil || !rotationOperationID.MatchString(operation) {
+	return j.beginRotationWithClock(operation, func() time.Time { return now })
+}
+func (j *RotationJournal) beginRotationWithClock(operation string, clock func() time.Time) error {
+	if j == nil || !rotationOperationID.MatchString(operation) || clock == nil {
 		return errors.New("operation rejected")
 	}
-	return j.record(operation, j.target, "rotation-intent", 0, 0, now)
+	return j.record(operation, j.target, "rotation-intent", 0, 0, clock(), clock)
 }
 
-func (j *RotationJournal) record(operation string, target [32]byte, next string, notBefore, expires int64, now time.Time) error {
+func (j *RotationJournal) record(operation string, target [32]byte, next string, notBefore, expires int64, now time.Time, afterSync func() time.Time) error {
 	if err := protectedDirectory(filepath.Dir(j.path)); err != nil {
 		return errors.New("journal directory rejected")
 	}
@@ -223,6 +239,17 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 	}
 	if err = f.Sync(); err != nil {
 		return errors.New("journal sync failed")
+	}
+	// The synced intent remains a fence even when the grant expires during I/O.
+	// A real adapter must recheck its own trusted clock immediately before use.
+	if next == "rotation-intent" {
+		if afterSync == nil {
+			return errors.New("approval window unavailable")
+		}
+		checked := afterSync().Unix()
+		if checked < notBefore || checked >= expires {
+			return errors.New("approval window expired after intent")
+		}
 	}
 	return nil
 }

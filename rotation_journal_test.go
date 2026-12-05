@@ -33,7 +33,7 @@ func TestRotationGrantIsSingleUseAfterRestart(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	target := [32]byte{1}
 	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
-	j, err := OpenRotationJournal(path, pub, target)
+	j, err := InitRotationJournal(path, pub, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestRotationGrantRejectsWrongTargetSignerAndExpiry(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	target := [32]byte{1}
 	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
-	wrong, err := OpenRotationJournal(path, pub, [32]byte{2})
+	wrong, err := InitRotationJournal(path, pub, [32]byte{2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestRotationGrantConcurrentUseAllowsOnlyOne(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	target := [32]byte{1}
 	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
-	a, err := OpenRotationJournal(path, pub, target)
+	a, err := InitRotationJournal(path, pub, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestRotationJournalRejectsMalformedTail(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	target := [32]byte{1}
 	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
-	j, err := OpenRotationJournal(path, pub, target)
+	j, err := InitRotationJournal(path, pub, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestRotationIntentRequiresUnexpiredConsumedGrantAndIsSingleUse(t *testing.T
 	now := time.Unix(1800000000, 0)
 	target := [32]byte{1}
 	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
-	j, err := OpenRotationJournal(path, pub, target)
+	j, err := InitRotationJournal(path, pub, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestRotationIntentRejectsClockBeforeGrantWindow(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	target := [32]byte{1}
 	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
-	j, err := OpenRotationJournal(path, pub, target)
+	j, err := InitRotationJournal(path, pub, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestRotationJournalFencesCompetingOperationsOnSameTarget(t *testing.T) {
 	}
 	a := makeGrant("12345678-1234-4234-8234-123456789abc")
 	b := makeGrant("12345678-1234-4234-8234-123456789abd")
-	j, err := OpenRotationJournal(path, pub, target)
+	j, err := InitRotationJournal(path, pub, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,5 +227,63 @@ func TestRotationJournalFencesCompetingOperationsOnSameTarget(t *testing.T) {
 	}
 	if j.consumeGrantAt(b, now) == nil {
 		t.Fatal("competing target operation accepted")
+	}
+}
+
+func TestRotationJournalReopenFailsClosedWhenStateMissing(t *testing.T) {
+	dir := testDir(t)
+	path := filepath.Join(dir, "ops")
+	now := time.Unix(1800000000, 0)
+	target := [32]byte{1}
+	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
+	if _, err := OpenRotationJournal(path, pub, target); err == nil {
+		t.Fatal("missing journal silently created")
+	}
+	j, err := InitRotationJournal(path, pub, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = InitRotationJournal(path, pub, target); err == nil {
+		t.Fatal("existing journal reinitialised")
+	}
+	if err = j.consumeGrantAt(g, now); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = OpenRotationJournal(path, pub, target); err == nil {
+		t.Fatal("missing prior state silently recreated")
+	}
+}
+func TestRotationIntentRechecksAfterDurableWrite(t *testing.T) {
+	path := filepath.Join(testDir(t), "ops")
+	now := time.Unix(1800000000, 0)
+	target := [32]byte{1}
+	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
+	j, err := InitRotationJournal(path, pub, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.consumeGrantAt(g, now); err != nil {
+		t.Fatal(err)
+	}
+	times := 0
+	clock := func() time.Time {
+		times++
+		if times == 1 {
+			return now
+		}
+		return now.Add(2 * time.Minute)
+	}
+	if j.beginRotationWithClock(g.Operation, clock) == nil {
+		t.Fatal("success returned after grant expired during write")
+	}
+	restarted, err := OpenRotationJournal(path, pub, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.beginRotationAt(g.Operation, now) == nil {
+		t.Fatal("recorded irreversible fence was lost")
 	}
 }
