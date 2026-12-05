@@ -1,9 +1,12 @@
 package keybroker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,7 +19,7 @@ const (
 	mastraManifestOrigin = "https://manifest.zuberi.cc"
 	mastraTierPath       = "/api/v1/routing/mastra-factory/header-tiers"
 	mastraReadKeyPath    = "/api/v1/agents/mastra-factory/key"
-	mastraRotateKeyPath  = "/api/v1/agents/mastra-factory/rotate-key"
+	mastraRotateKeyPath  = "/api/v1/mastra-research/rotate-dedicated-key"
 	mastraRecipient      = "ai1/mastra-research"
 )
 
@@ -91,20 +94,16 @@ func (r mastraManifestRotation) run(ctx context.Context, grant RotationGrant) ma
 		r.verifyHarness(ctx) != nil {
 		return mastraRotationDenied
 	}
-	oldKey, err := r.readKey(ctx, http.MethodGet, mastraReadKeyPath)
-	if err != nil {
-		return mastraRotationDenied
-	}
 	if err := r.journal.BeginRotation(grant.Operation); err != nil || ctx.Err() != nil {
 		return mastraRotationPending
 	}
 	// The journal retains the intent if the acknowledgement is lost. A later
 	// current-key read alone cannot establish that this operation issued it.
-	rotated, err := r.readKey(ctx, http.MethodPost, mastraRotateKeyPath)
-	if err != nil || subtle.ConstantTimeCompare([]byte(oldKey), []byte(rotated)) == 1 {
+	rotated, err := r.rotateKey(ctx, grant)
+	if err != nil {
 		return mastraRotationPending
 	}
-	current, err := r.readKey(ctx, http.MethodGet, mastraReadKeyPath)
+	current, err := r.readKey(ctx)
 	if err != nil || subtle.ConstantTimeCompare([]byte(rotated), []byte(current)) != 1 {
 		return mastraRotationPending
 	}
@@ -123,7 +122,7 @@ func (r mastraManifestRotation) verifyHarness(ctx context.Context) error {
 		HeaderKey   string `json:"header_key"`
 		HeaderValue string `json:"header_value"`
 	}
-	if err := r.exchange(ctx, http.MethodGet, mastraTierPath, &rows); err != nil {
+	if err := r.exchange(ctx, http.MethodGet, mastraTierPath, nil, &rows); err != nil {
 		return err
 	}
 	matches := 0
@@ -139,27 +138,54 @@ func (r mastraManifestRotation) verifyHarness(ctx context.Context) error {
 	return nil
 }
 
-func (r mastraManifestRotation) readKey(ctx context.Context, method, path string) (string, error) {
-	var reply struct {
-		APIKey string `json:"apiKey"`
+func (r mastraManifestRotation) rotateKey(ctx context.Context, grant RotationGrant) (string, error) {
+	input := struct {
+		Operation string `json:"operation"`
+		Target    string `json:"target"`
+		NotBefore int64  `json:"notBefore"`
+		Expires   int64  `json:"expires"`
+		Signature string `json:"signature"`
+	}{grant.Operation, hex.EncodeToString(grant.Target[:]), grant.NotBefore, grant.Expires,
+		base64.RawURLEncoding.EncodeToString(grant.Signature)}
+	body, err := json.Marshal(input)
+	if err != nil {
+		return "", errManifestOperation
 	}
-	if err := r.exchange(ctx, method, path, &reply); err != nil || !mastraCredentialFormat.MatchString(reply.APIKey) {
+	var reply struct {
+		APIKey    string `json:"apiKey"`
+		Operation string `json:"operation"`
+	}
+	if err := r.exchange(ctx, http.MethodPost, mastraRotateKeyPath, bytes.NewReader(body), &reply); err != nil ||
+		reply.Operation != grant.Operation || !mastraCredentialFormat.MatchString(reply.APIKey) {
 		return "", errManifestOperation
 	}
 	return reply.APIKey, nil
 }
 
-func (r mastraManifestRotation) exchange(ctx context.Context, method, path string, out any) error {
-	if !(method == http.MethodGet && (path == mastraTierPath || path == mastraReadKeyPath) ||
-		method == http.MethodPost && path == mastraRotateKeyPath) {
+func (r mastraManifestRotation) readKey(ctx context.Context) (string, error) {
+	var reply struct {
+		APIKey string `json:"apiKey"`
+	}
+	if err := r.exchange(ctx, http.MethodGet, mastraReadKeyPath, nil, &reply); err != nil || !mastraCredentialFormat.MatchString(reply.APIKey) {
+		return "", errManifestOperation
+	}
+	return reply.APIKey, nil
+}
+
+func (r mastraManifestRotation) exchange(ctx context.Context, method, path string, body io.Reader, out any) error {
+	if !(method == http.MethodGet && body == nil && (path == mastraTierPath || path == mastraReadKeyPath) ||
+		method == http.MethodPost && body != nil && path == mastraRotateKeyPath) {
 		return errManifestOperation
 	}
-	req, err := http.NewRequestWithContext(ctx, method, mastraManifestOrigin+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, mastraManifestOrigin+path, body)
 	if err != nil {
 		return errManifestOperation
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	client := &http.Client{Transport: r.operator, Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)

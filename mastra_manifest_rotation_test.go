@@ -2,6 +2,10 @@ package keybroker
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,17 +54,21 @@ func TestMastraRotationHandoff(t *testing.T) {
 		harnessID:      "12345678-1234-4234-8234-123456789ab2",
 		reviewerRuleID: "12345678-1234-4234-8234-123456789ab3",
 	}
+	target := scope.target()
+	if hex.EncodeToString(target[:]) != "144b5a89416c2708d431226a33964bd2bba4e0c1f2869506fb5de281b6ba4bf0" {
+		t.Fatal("signed target differed from the native Manifest vector")
+	}
 	oldKey := "mnfst_" + strings.Repeat("O", 43)
 	newKey := "mnfst_" + strings.Repeat("N", 43)
-	for _, mode := range []string{"success", "lost reply", "wrong key on readback", "redirect", "wrong tenant", "no attestation"} {
+	for _, mode := range []string{"success", "lost reply", "wrong operation", "wrong key on readback", "redirect", "wrong tenant", "no attestation"} {
 		t.Run(mode, func(t *testing.T) {
-			paths := []string{mastraTierPath, mastraReadKeyPath, mastraRotateKeyPath, mastraReadKeyPath}
+			paths := []string{mastraTierPath, mastraRotateKeyPath, mastraReadKeyPath}
 			wantState := mastraRotationPending
 			switch mode {
 			case "success":
 				wantState = mastraCredentialStaged
-			case "lost reply", "redirect":
-				paths = paths[:3]
+			case "lost reply", "redirect", "wrong operation":
+				paths = paths[:2]
 			case "wrong tenant":
 				wantState, paths = mastraRotationDenied, paths[:1]
 			case "no attestation":
@@ -101,10 +109,33 @@ func TestMastraRotationHandoff(t *testing.T) {
 					body = fmt.Sprintf(`[{"id":%q,"tenant_id":%q,"agent_id":%q,"enabled":true,"header_key":"x-manifest-tier","header_value":"research-reviewer"}]`,
 						scope.reviewerRuleID, tenant, scope.harnessID)
 				case mastraReadKeyPath:
-					if index == 1 || mode == "wrong key on readback" {
+					if mode == "wrong key on readback" {
 						body = fmt.Sprintf(`{"apiKey":%q}`, oldKey)
 					}
 				case mastraRotateKeyPath:
+					if req.Header.Get("Content-Type") != "application/json" {
+						t.Fatal("signed rotation request was not JSON")
+					}
+					var payload struct {
+						Operation string `json:"operation"`
+						Target    string `json:"target"`
+						NotBefore int64  `json:"notBefore"`
+						Expires   int64  `json:"expires"`
+						Signature string `json:"signature"`
+					}
+					if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+						t.Fatal("missing encoded signed grant")
+					}
+					signature, err := base64.RawURLEncoding.DecodeString(payload.Signature)
+					if err != nil || payload.Operation != grant.Operation || payload.Target != hex.EncodeToString(grant.Target[:]) ||
+						payload.NotBefore != grant.NotBefore || payload.Expires != grant.Expires || !ed25519.Verify(pub, grant.SigningMessage(), signature) {
+						t.Fatal("rotation request grant did not match the authorised operation")
+					}
+					operation := grant.Operation
+					if mode == "wrong operation" {
+						operation = "another-operation"
+					}
+					body = fmt.Sprintf(`{"apiKey":%q,"operation":%q}`, newKey, operation)
 					switch mode {
 					case "lost reply":
 						return nil, errors.New("response lost")
