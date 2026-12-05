@@ -186,3 +186,46 @@ func TestRotationJournalRejectsSymlinkHardlinkAndOpenDirectory(t *testing.T) {
 		t.Fatal("open directory accepted")
 	}
 }
+
+func TestRotationIntentRejectsClockBeforeGrantWindow(t *testing.T) {
+	path := filepath.Join(testDir(t), "ops")
+	now := time.Unix(1800000000, 0)
+	target := [32]byte{1}
+	pub, g := testGrant(t, target, "12345678-1234-4234-8234-123456789abc", now)
+	j, err := OpenRotationJournal(path, pub, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.consumeGrantAt(g, now); err != nil {
+		t.Fatal(err)
+	}
+	if j.beginRotationAt(g.Operation, now.Add(-time.Minute)) == nil {
+		t.Fatal("clock rollback accepted")
+	}
+}
+func TestRotationJournalFencesCompetingOperationsOnSameTarget(t *testing.T) {
+	path := filepath.Join(testDir(t), "ops")
+	now := time.Unix(1800000000, 0)
+	target := [32]byte{1}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeGrant := func(op string) RotationGrant {
+		g := RotationGrant{Operation: op, Target: target, NotBefore: now.Unix(), Expires: now.Add(time.Minute).Unix()}
+		g.Signature = ed25519.Sign(priv, g.SigningMessage())
+		return g
+	}
+	a := makeGrant("12345678-1234-4234-8234-123456789abc")
+	b := makeGrant("12345678-1234-4234-8234-123456789abd")
+	j, err := OpenRotationJournal(path, pub, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.consumeGrantAt(a, now); err != nil {
+		t.Fatal(err)
+	}
+	if j.consumeGrantAt(b, now) == nil {
+		t.Fatal("competing target operation accepted")
+	}
+}

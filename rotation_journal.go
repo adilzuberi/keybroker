@@ -40,6 +40,7 @@ type rotationEntry struct {
 	Target    string `json:"target"`
 	Phase     string `json:"phase"`
 	Expires   int64  `json:"expires"`
+	NotBefore int64  `json:"not_before"`
 }
 
 type RotationJournal struct {
@@ -112,7 +113,7 @@ func (j *RotationJournal) consumeGrantAt(g RotationGrant, now time.Time) error {
 	if j == nil || !rotationOperationID.MatchString(g.Operation) || g.Target != j.target || g.NotBefore < 0 || g.Expires <= g.NotBefore || g.Expires-g.NotBefore > 300 || now.Unix() < g.NotBefore || now.Unix() >= g.Expires || !ed25519.Verify(j.public, g.SigningMessage(), g.Signature) {
 		return errors.New("grant rejected")
 	}
-	return j.record(g.Operation, j.target, "grant-consumed", g.Expires, now)
+	return j.record(g.Operation, j.target, "grant-consumed", g.NotBefore, g.Expires, now)
 }
 
 // BeginRotation writes and syncs the irreversible intent exactly once. An
@@ -126,10 +127,10 @@ func (j *RotationJournal) beginRotationAt(operation string, now time.Time) error
 	if j == nil || !rotationOperationID.MatchString(operation) {
 		return errors.New("operation rejected")
 	}
-	return j.record(operation, j.target, "rotation-intent", 0, now)
+	return j.record(operation, j.target, "rotation-intent", 0, 0, now)
 }
 
-func (j *RotationJournal) record(operation string, target [32]byte, next string, expires int64, now time.Time) error {
+func (j *RotationJournal) record(operation string, target [32]byte, next string, notBefore, expires int64, now time.Time) error {
 	if err := protectedDirectory(filepath.Dir(j.path)); err != nil {
 		return errors.New("journal directory rejected")
 	}
@@ -166,7 +167,7 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 		var entry rotationEntry
 		dec := json.NewDecoder(bytes.NewReader(line))
 		dec.DisallowUnknownFields()
-		if dec.Decode(&entry) != nil || entry.Version != 1 || !rotationOperationID.MatchString(entry.Operation) || len(entry.Target) != 64 || entry.Expires <= 0 {
+		if dec.Decode(&entry) != nil || entry.Version != 1 || !rotationOperationID.MatchString(entry.Operation) || len(entry.Target) != 64 || entry.NotBefore < 0 || entry.Expires <= entry.NotBefore || entry.Expires-entry.NotBefore > 300 {
 			return errors.New("journal corrupt")
 		}
 		if _, err := hex.DecodeString(entry.Target); err != nil {
@@ -182,7 +183,7 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 				return errors.New("journal corrupt")
 			}
 		} else if entry.Phase == "rotation-intent" {
-			if !exists || prev.Phase != "grant-consumed" || prev.Target != entry.Target || prev.Expires != entry.Expires {
+			if !exists || prev.Phase != "grant-consumed" || prev.Target != entry.Target || prev.Expires != entry.Expires || prev.NotBefore != entry.NotBefore {
 				return errors.New("journal corrupt")
 			}
 		} else {
@@ -196,15 +197,21 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 		if exists {
 			return errors.New("grant already used")
 		}
+		for _, ongoing := range states {
+			if ongoing.Target == targetHex {
+				return errors.New("target operation pending")
+			}
+		}
 	} else if next == "rotation-intent" {
-		if !exists || prev.Phase != "grant-consumed" || prev.Target != targetHex || now.Unix() >= prev.Expires {
+		if !exists || prev.Phase != "grant-consumed" || prev.Target != targetHex || (now.Unix() < prev.NotBefore || now.Unix() >= prev.Expires) {
 			return errors.New("rotation intent rejected")
 		}
+		notBefore = prev.NotBefore
 		expires = prev.Expires
 	} else {
 		return errors.New("transition rejected")
 	}
-	entry := rotationEntry{Version: 1, Operation: operation, Target: targetHex, Phase: next, Expires: expires}
+	entry := rotationEntry{Version: 1, Operation: operation, Target: targetHex, Phase: next, NotBefore: notBefore, Expires: expires}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return errors.New("journal encode failed")
