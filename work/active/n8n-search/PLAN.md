@@ -3,3 +3,4 @@
 | Slice | Outcome | Status |
 |---|---|---|
 | 01-search | Private Mastra session searches n8n via broker-owned OAuth | Offline adapter only; authenticated custody and live journey missing |
+| 02-oauth-custody | Broker owns encrypted read-only OAuth grant and renewal | Synthetic candidate; onboarding, identity, review and live proof pending |
