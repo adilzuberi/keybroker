@@ -28,9 +28,10 @@ type Authority interface{ Authorize(context.Context) bool }
 // refresh, revocation and custody; never implement it using model arguments.
 type Credentials interface {
 	AccessToken(context.Context) (string, error)
+	GrantValid(context.Context) bool
 }
 type Audit interface {
-	Record(context.Context, string, bool) error
+	Record(context.Context, string, string) error
 }
 
 type Workflow struct {
@@ -48,7 +49,8 @@ type Searcher struct {
 
 // New fixes the upstream destination and rejects all redirects.
 func New(authority Authority, credentials Credentials, audit Audit) (*Searcher, error) {
-	return newWithTransport(authority, credentials, audit, nil)
+	transport := &http.Transport{Proxy: nil, ForceAttemptHTTP2: true}
+	return newWithTransport(authority, credentials, audit, transport)
 }
 func newWithTransport(authority Authority, credentials Credentials, audit Audit, transport http.RoundTripper) (*Searcher, error) {
 	if authority == nil || credentials == nil || audit == nil {
@@ -57,21 +59,32 @@ func newWithTransport(authority Authority, credentials Credentials, audit Audit,
 	return &Searcher{authority, credentials, audit, &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
-func (s *Searcher) Search(ctx context.Context, query string, limit int) ([]Workflow, error) {
-	if err := s.audit.Record(ctx, "n8n.workflow.search", false); err != nil {
+func (s *Searcher) Search(ctx context.Context, query string, limit int) (workflows []Workflow, resultErr error) {
+	if err := s.audit.Record(ctx, "n8n.workflow.search", "attempt"); err != nil {
 		return nil, errors.New("audit unavailable")
 	}
+	auditContext := ctx
+	outcome := "failed"
+	defer func() {
+		if err := s.audit.Record(auditContext, "n8n.workflow.search", outcome); err != nil {
+			workflows = nil
+			resultErr = errors.New("audit unavailable")
+		}
+	}()
 	if !s.authority.Authorize(ctx) {
+		outcome = "denied"
 		return nil, errors.New("caller denied")
 	}
 	query = strings.TrimSpace(query)
 	if query == "" || len(query) > 128 || strings.IndexFunc(query, unicode.IsControl) >= 0 || limit < 1 || limit > 10 {
+		outcome = "denied"
 		return nil, errors.New("invalid search")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	token, err := s.credentials.AccessToken(ctx)
-	if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
+	if err != nil || token == "" || strings.ContainsAny(token, "\r\n") || !s.credentials.GrantValid(ctx) {
+		outcome = "denied"
 		return nil, errors.New("n8n authorisation unavailable")
 	}
 	initial, session, err := s.rpc(ctx, token, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "mastra-n8n-search", "version": "1.0"}}})
@@ -105,16 +118,18 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) ([]Workf
 	if json.Unmarshal([]byte(payload.Content[0].Text), &data) != nil || len(data.Data) > limit {
 		return nil, errors.New("invalid n8n response")
 	}
-	workflows := make([]Workflow, 0, len(data.Data))
+	workflows = make([]Workflow, 0, len(data.Data))
 	for _, item := range data.Data {
-		if item.ID == "" || len(item.ID) > 128 || item.Name == "" || len(item.Name) > 256 || item.Active == nil || strings.IndexFunc(item.ID+item.Name, unicode.IsControl) >= 0 {
+		if item.ID == "" || len(item.ID) > 128 || item.Name == "" || len(item.Name) > 256 || item.Active == nil || strings.IndexFunc(item.ID+item.Name, unicode.IsControl) >= 0 || strings.Contains(item.ID, token) || strings.Contains(item.Name, token) {
 			return nil, errors.New("invalid n8n response")
 		}
 		workflows = append(workflows, Workflow{item.ID, item.Name, *item.Active})
 	}
-	if err := s.audit.Record(ctx, "n8n.workflow.search", true); err != nil {
-		return nil, errors.New("audit unavailable")
+	if !s.authority.Authorize(ctx) || !s.credentials.GrantValid(ctx) {
+		outcome = "denied"
+		return nil, errors.New("caller or grant no longer authorised")
 	}
+	outcome = "success"
 	return workflows, nil
 }
 

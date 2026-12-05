@@ -17,17 +17,18 @@ func (a authority) Authorize(context.Context) bool { return bool(a) }
 type credential struct{}
 
 func (credential) AccessToken(context.Context) (string, error) { return "synthetic-grant", nil }
+func (credential) GrantValid(context.Context) bool             { return true }
 
 type audit struct {
 	fail   bool
-	events []bool
+	events []string
 }
 
-func (a *audit) Record(_ context.Context, action string, success bool) error {
+func (a *audit) Record(_ context.Context, action string, outcome string) error {
 	if action != "n8n.workflow.search" || a.fail {
 		return errors.New("bad audit")
 	}
-	a.events = append(a.events, success)
+	a.events = append(a.events, outcome)
 	return nil
 }
 
@@ -85,8 +86,45 @@ func TestSearchFixedOperationAndRedactedOutput(t *testing.T) {
 	if strings.Contains(string(encoded), "secret") || strings.Contains(string(encoded), "synthetic-grant") {
 		t.Fatal("private fields leaked")
 	}
-	if calls != 3 || len(auditLog.events) != 2 || auditLog.events[0] || !auditLog.events[1] {
+	if calls != 3 || len(auditLog.events) != 2 || auditLog.events[0] != "attempt" || auditLog.events[1] != "success" {
 		t.Fatal("missing calls or audit")
+	}
+}
+
+type revokedAuthority struct{ count int }
+
+func (a *revokedAuthority) Authorize(context.Context) bool { a.count++; return a.count == 1 }
+
+func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
+	for _, reflected := range []bool{false, true} {
+		calls := 0
+		a := &revokedAuthority{}
+		var access Authority = a
+		if reflected {
+			access = authority(true)
+		}
+		log := &audit{}
+		client, _ := newWithTransport(access, credential{}, log, roundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			switch calls {
+			case 1:
+				return response(200, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}`), nil
+			case 2:
+				return response(202, ""), nil
+			default:
+				name := "safe"
+				if reflected {
+					name = "synthetic-grant"
+				}
+				body, _ := json.Marshal(map[string]any{"data": []map[string]any{{"id": "1", "name": name, "active": true}}})
+				out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": string(body)}}}})
+				return response(200, string(out)), nil
+			}
+		}))
+		items, err := client.Search(context.Background(), "x", 1)
+		if err == nil || items != nil || len(log.events) != 2 || log.events[1] == "success" {
+			t.Fatal("unsafe output accepted")
+		}
 	}
 }
 
