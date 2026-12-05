@@ -2,7 +2,10 @@
 // registered as a Keybroker capability and must not be used with real keys.
 package rotationfixture
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type Outcome string
 
@@ -16,13 +19,16 @@ const (
 // deployment requires an independently enforced identity, a human grant, a
 // synchronous durable journal, exclusive provider lock and secret custody.
 type Port interface {
-	Audit() error
-	ConsumeGrant() error
-	Preflight() error
-	Begin() (bool, error)
-	Rotate() error
-	ReconcileAndApply() error
-	Phase() (string, error)
+	Audit(context.Context) error
+	ConsumeGrant(context.Context) error
+	Preflight(context.Context) error
+	Begin(context.Context) (bool, error)
+	Rotate(context.Context) error
+	ReconcileAndApply(context.Context) error
+	Phase(context.Context) (string, error)
+	VerifyGeneration(context.Context) error
+	VerifyOldRejected(context.Context) error
+	RecordCompletion(context.Context) error
 }
 
 // Start makes at most one attempt if the simulated journal enforces atomic,
@@ -31,30 +37,38 @@ func Start(ctx context.Context, p Port) Outcome {
 	if ctx.Err() != nil || p == nil {
 		return Denied
 	}
-	if p.Audit() != nil {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if p.Audit(ctx) != nil {
 		return Denied
 	}
-	phase, err := p.Phase()
+	phase, err := p.Phase(ctx)
 	if err != nil {
 		return Denied
+	}
+	if phase == "complete" {
+		return Complete
 	}
 	if phase != "" {
 		return Unknown
 	}
-	if p.Preflight() != nil || p.ConsumeGrant() != nil {
+	if p.Preflight(ctx) != nil || p.ConsumeGrant(ctx) != nil {
 		return Denied
 	}
-	begun, err := p.Begin()
+	begun, err := p.Begin(ctx)
 	if err != nil {
 		return Unknown
 	}
 	if !begun {
 		return Unknown
 	}
-	if ctx.Err() != nil || p.Rotate() != nil {
+	if ctx.Err() != nil || p.Rotate(ctx) != nil {
 		return Unknown
 	}
-	if ctx.Err() != nil || p.ReconcileAndApply() != nil {
+	if ctx.Err() != nil || p.ReconcileAndApply(ctx) != nil {
+		return Unknown
+	}
+	if ctx.Err() != nil || p.VerifyGeneration(ctx) != nil || ctx.Err() != nil || p.VerifyOldRejected(ctx) != nil || ctx.Err() != nil || p.RecordCompletion(ctx) != nil {
 		return Unknown
 	}
 	return Complete

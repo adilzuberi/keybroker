@@ -1,0 +1,221 @@
+package keybroker
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"syscall"
+	"time"
+)
+
+// RotationGrant is an exact-operation authorisation, not a credential. It is
+// deliberately not registered with the broker's existing same-user endpoint.
+// A separately trusted human signer and a protected broker identity are needed
+// before any such grant can authorise a real key operation.
+type RotationGrant struct {
+	Operation string
+	Target    [32]byte
+	NotBefore int64
+	Expires   int64
+	Signature []byte
+}
+
+var rotationOperationID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func (g RotationGrant) SigningMessage() []byte {
+	return []byte(fmt.Sprintf("keybroker:mastra-factory:rotation-grant:v1\n%s\n%s\n%d\n%d\n", g.Operation, hex.EncodeToString(g.Target[:]), g.NotBefore, g.Expires))
+}
+
+type rotationEntry struct {
+	Version   int    `json:"version"`
+	Operation string `json:"operation"`
+	Target    string `json:"target"`
+	Phase     string `json:"phase"`
+	Expires   int64  `json:"expires"`
+}
+
+type RotationJournal struct {
+	path   string
+	public ed25519.PublicKey
+	target [32]byte
+}
+
+// OpenRotationJournal requires a pre-existing, owner-only directory. This is
+// a same-operating-system-user boundary only, not a harness identity boundary.
+func OpenRotationJournal(path string, public ed25519.PublicKey, target [32]byte) (*RotationJournal, error) {
+	if len(public) != ed25519.PublicKeySize || target == ([32]byte{}) {
+		return nil, errors.New("trusted configuration rejected")
+	}
+	if path == "" || !filepath.IsAbs(path) {
+		return nil, errors.New("journal path rejected")
+	}
+	if err := protectedDirectory(filepath.Dir(path)); err != nil {
+		return nil, errors.New("journal directory rejected")
+	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, errors.New("journal open rejected")
+	}
+	f := os.NewFile(uintptr(fd), "rotation journal")
+	defer f.Close()
+	if err := validateRotationFile(path, f); err != nil {
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		return nil, errors.New("journal sync failed")
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return nil, errors.New("journal directory sync failed")
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return nil, errors.New("journal directory sync failed")
+	}
+	return &RotationJournal{path: path, public: append(ed25519.PublicKey(nil), public...), target: target}, nil
+}
+
+func validateRotationFile(path string, f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return errors.New("journal identity rejected")
+	}
+	attr, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || int(attr.Uid) != os.Geteuid() || attr.Nlink != 1 {
+		return errors.New("journal identity rejected")
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(st, current) {
+		return errors.New("journal identity rejected")
+	}
+	return nil
+}
+
+// ConsumeGrant atomically records use before any rotation can be attempted.
+// It does not itself authorise or perform network operations. Callers must
+// separately audit, validate target/custody and guard Factory concurrency.
+func (j *RotationJournal) ConsumeGrant(g RotationGrant) error {
+	return j.consumeGrantAt(g, time.Now())
+}
+
+// The clock argument is test-only; the registered operation must use the
+// broker clock and never accept a timestamp or signer from a client request.
+func (j *RotationJournal) consumeGrantAt(g RotationGrant, now time.Time) error {
+	if j == nil || !rotationOperationID.MatchString(g.Operation) || g.Target != j.target || g.NotBefore < 0 || g.Expires <= g.NotBefore || g.Expires-g.NotBefore > 300 || now.Unix() < g.NotBefore || now.Unix() >= g.Expires || !ed25519.Verify(j.public, g.SigningMessage(), g.Signature) {
+		return errors.New("grant rejected")
+	}
+	return j.record(g.Operation, j.target, "grant-consumed", g.Expires, now)
+}
+
+// BeginRotation writes and syncs the irreversible intent exactly once. An
+// unknown outcome after this call must never be treated as permission to call
+// rotation again; it requires separately implemented trusted reconciliation.
+func (j *RotationJournal) BeginRotation(operation string) error {
+	return j.beginRotationAt(operation, time.Now())
+}
+
+func (j *RotationJournal) beginRotationAt(operation string, now time.Time) error {
+	if j == nil || !rotationOperationID.MatchString(operation) {
+		return errors.New("operation rejected")
+	}
+	return j.record(operation, j.target, "rotation-intent", 0, now)
+}
+
+func (j *RotationJournal) record(operation string, target [32]byte, next string, expires int64, now time.Time) error {
+	if err := protectedDirectory(filepath.Dir(j.path)); err != nil {
+		return errors.New("journal directory rejected")
+	}
+	fd, err := syscall.Open(j.path, syscall.O_RDWR|syscall.O_APPEND|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("journal unavailable")
+	}
+	f := os.NewFile(uintptr(fd), "rotation journal")
+	defer f.Close()
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.New("journal busy")
+	}
+	defer syscall.Flock(fd, syscall.LOCK_UN)
+	if err := validateRotationFile(j.path, f); err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() > 1<<20 {
+		return errors.New("journal size rejected")
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return errors.New("journal unavailable")
+	}
+	reader := bufio.NewReader(f)
+	states := map[string]rotationEntry{}
+	for {
+		line, e := reader.ReadBytes('\n')
+		if e == io.EOF && len(line) == 0 {
+			break
+		}
+		if e != nil || len(line) > 1024 {
+			return errors.New("journal corrupt")
+		}
+		var entry rotationEntry
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&entry) != nil || entry.Version != 1 || !rotationOperationID.MatchString(entry.Operation) || len(entry.Target) != 64 || entry.Expires <= 0 {
+			return errors.New("journal corrupt")
+		}
+		if _, err := hex.DecodeString(entry.Target); err != nil {
+			return errors.New("journal corrupt")
+		}
+		var extra any
+		if dec.Decode(&extra) != io.EOF {
+			return errors.New("journal corrupt")
+		}
+		prev, exists := states[entry.Operation]
+		if entry.Phase == "grant-consumed" {
+			if exists {
+				return errors.New("journal corrupt")
+			}
+		} else if entry.Phase == "rotation-intent" {
+			if !exists || prev.Phase != "grant-consumed" || prev.Target != entry.Target || prev.Expires != entry.Expires {
+				return errors.New("journal corrupt")
+			}
+		} else {
+			return errors.New("journal corrupt")
+		}
+		states[entry.Operation] = entry
+	}
+	prev, exists := states[operation]
+	targetHex := hex.EncodeToString(target[:])
+	if next == "grant-consumed" {
+		if exists {
+			return errors.New("grant already used")
+		}
+	} else if next == "rotation-intent" {
+		if !exists || prev.Phase != "grant-consumed" || prev.Target != targetHex || now.Unix() >= prev.Expires {
+			return errors.New("rotation intent rejected")
+		}
+		expires = prev.Expires
+	} else {
+		return errors.New("transition rejected")
+	}
+	entry := rotationEntry{Version: 1, Operation: operation, Target: targetHex, Phase: next, Expires: expires}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return errors.New("journal encode failed")
+	}
+	data = append(data, '\n')
+	n, err := f.Write(data)
+	if err != nil || n != len(data) {
+		return errors.New("journal write failed")
+	}
+	if err = f.Sync(); err != nil {
+		return errors.New("journal sync failed")
+	}
+	return nil
+}
