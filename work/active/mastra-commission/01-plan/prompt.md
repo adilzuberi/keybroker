@@ -1,0 +1,1 @@
+Prepare a non-executable, source-only commissioning plan that preserves the health-only broker and requires a separately enrolled service/workload, exact signed and reviewed artifact, independent operator trust, and separate operation approval. No credentials, registration, installation or deployment. Test only synthetic inputs.
