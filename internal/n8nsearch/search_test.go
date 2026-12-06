@@ -74,7 +74,7 @@ func TestSearchFixedOperationAndRedactedOutput(t *testing.T) {
 				r.Header.Get("MCP-Protocol-Version") != protocolVersion || r.Header.Get("Mcp-Session-Id") != "test-session" {
 				t.Fatal("unexpected tool or args")
 			}
-			return response(200, `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"data\":[{\"id\":\"id1\",\"name\":\"Skillpack\",\"active\":true,\"credential\":\"secret\"}]}"}]}}`), nil
+			return response(200, `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"count":1,"data":[{"id":"id1","name":"Skillpack","active":true,"credential":"secret"}]},"content":[{"type":"text","text":"{\"data\":[{\"id\":\"id1\",\"name\":\"Skillpack\",\"active\":true,\"credential\":\"secret\"}],\"count\":1}"}]}}`), nil
 		}
 		t.Fatal("too many calls")
 		return nil, nil
@@ -83,7 +83,7 @@ func TestSearchFixedOperationAndRedactedOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, err := client.Search(context.Background(), "Skillpack", 2)
-	if err != nil || len(items) != 1 || items[0].ID != "id1" || !items[0].Active {
+	if err != nil || len(items) != 1 || items[0].ID != "id1" || items[0].Active == nil || !*items[0].Active {
 		t.Fatalf("unexpected result %v", err)
 	}
 	encoded, _ := json.Marshal(items)
@@ -120,7 +120,7 @@ func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 				if reflected {
 					name = "synthetic-grant"
 				}
-				body, _ := json.Marshal(map[string]any{"data": []map[string]any{{"id": "1", "name": name, "active": true}}})
+				body, _ := json.Marshal(map[string]any{"count": 1, "data": []map[string]any{{"id": "1", "name": name, "active": true}}})
 				out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": string(body)}}}})
 				return response(200, string(out)), nil
 			}
@@ -128,6 +128,31 @@ func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 		items, err := client.Search(context.Background(), "x", 1)
 		if err == nil || items != nil || calls != 3 || len(log.events) != 2 || log.events[1] == "success" {
 			t.Fatal("unsafe output accepted")
+		}
+	}
+}
+
+func TestWorkflowPreviewPreservesNullableFieldsAndRejectsBrokenEnvelopes(t *testing.T) {
+	raw := []byte(`{"count":3,"data":[{"id":"one","name":null,"active":null,"description":"internal fixture"}]}`)
+	got, err := workflowPreview(raw, "synthetic-grant", 1)
+	if err != nil || len(got) != 1 || got[0].ID != "one" || got[0].Name != nil || got[0].Active != nil {
+		t.Fatal("nullable workflow preview rejected")
+	}
+	got, err = workflowPreview([]byte(`{"count":0,"data":[]}`), "synthetic-grant", 1)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatal("valid empty response rejected")
+	}
+	for _, invalid := range []string{
+		`{}`,
+		`null`,
+		`{"count":0,"data":null}`,
+		`{"count":0,"data":[],"error":"upstream error"}`,
+		`{"count":-1,"data":[]}`,
+		`{"count":0,"data":[{"id":"one","name":null,"active":null}]}`,
+		`{"count":1,"data":[{"id":"one","active":null}]}`,
+	} {
+		if _, err := workflowPreview([]byte(invalid), "synthetic-grant", 1); err == nil {
+			t.Fatal("malformed response was accepted")
 		}
 	}
 }

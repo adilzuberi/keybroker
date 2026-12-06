@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -36,9 +37,9 @@ type Audit interface {
 }
 
 type Workflow struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Active bool   `json:"active"`
+	ID     string  `json:"id"`
+	Name   *string `json:"name"`
+	Active *bool   `json:"active"`
 }
 
 type Searcher struct {
@@ -104,8 +105,9 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (workflo
 		return nil, errors.New("n8n search failed")
 	}
 	var payload struct {
-		IsError bool `json:"isError"`
-		Content []struct {
+		IsError    bool            `json:"isError"`
+		Structured json.RawMessage `json:"structuredContent"`
+		Content    []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
@@ -113,22 +115,12 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (workflo
 	if json.Unmarshal(result.Result, &payload) != nil || payload.IsError || len(payload.Content) != 1 || payload.Content[0].Type != "text" {
 		return nil, errors.New("invalid n8n response")
 	}
-	var data struct {
-		Data []struct {
-			ID     string `json:"id"`
-			Name   string `json:"name"`
-			Active *bool  `json:"active"`
-		} `json:"data"`
-	}
-	if json.Unmarshal([]byte(payload.Content[0].Text), &data) != nil || len(data.Data) > limit {
+	workflows, err = workflowPreview([]byte(payload.Content[0].Text), token, limit)
+	if err != nil {
 		return nil, errors.New("invalid n8n response")
 	}
-	workflows = make([]Workflow, 0, len(data.Data))
-	for _, item := range data.Data {
-		if item.ID == "" || len(item.ID) > 128 || item.Name == "" || len(item.Name) > 256 || item.Active == nil || strings.IndexFunc(item.ID+item.Name, unicode.IsControl) >= 0 || strings.Contains(item.ID, token) || strings.Contains(item.Name, token) {
-			return nil, errors.New("invalid n8n response")
-		}
-		workflows = append(workflows, Workflow{item.ID, item.Name, *item.Active})
+	if len(payload.Structured) != 0 && !sameJSON(payload.Structured, []byte(payload.Content[0].Text)) {
+		return nil, errors.New("inconsistent n8n response")
 	}
 	if !s.authority.Authorize(ctx) || !s.credentials.GrantValid(ctx) {
 		outcome = "denied"
@@ -136,6 +128,42 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (workflo
 	}
 	outcome = "success"
 	return workflows, nil
+}
+
+func workflowPreview(raw []byte, token string, limit int) ([]Workflow, error) {
+	var data struct {
+		Data []struct {
+			ID     string          `json:"id"`
+			Name   json.RawMessage `json:"name"`
+			Active json.RawMessage `json:"active"`
+		} `json:"data"`
+		Count *int            `json:"count"`
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &data) != nil || data.Data == nil || len(data.Data) > limit ||
+		data.Count == nil || *data.Count < len(data.Data) || len(data.Error) != 0 {
+		return nil, errors.New("invalid n8n response")
+	}
+	out := make([]Workflow, 0, len(data.Data))
+	for _, item := range data.Data {
+		workflow := Workflow{ID: item.ID}
+		if !validWorkflowText(item.ID, token, 128) || json.Unmarshal(item.Name, &workflow.Name) != nil ||
+			json.Unmarshal(item.Active, &workflow.Active) != nil ||
+			workflow.Name != nil && !validWorkflowText(*workflow.Name, token, 256) {
+			return nil, errors.New("invalid n8n workflow")
+		}
+		out = append(out, workflow)
+	}
+	return out, nil
+}
+
+func validWorkflowText(text, token string, max int) bool {
+	return text != "" && len(text) <= max && strings.IndexFunc(text, unicode.IsControl) < 0 && !strings.Contains(text, token)
+}
+
+func sameJSON(left, right []byte) bool {
+	var a, b any
+	return json.Unmarshal(left, &a) == nil && json.Unmarshal(right, &b) == nil && reflect.DeepEqual(a, b)
 }
 
 type rpcResponse struct {
