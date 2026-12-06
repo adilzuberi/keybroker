@@ -34,6 +34,8 @@ func (a *audit) Record(_ context.Context, action string, outcome string) error {
 
 type roundTrip func(*http.Request) (*http.Response, error)
 
+const initialiseTools = `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}`
+
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func response(status int, content string) *http.Response {
 	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(content))}
@@ -53,21 +55,23 @@ func TestSearchFixedOperationAndRedactedOutput(t *testing.T) {
 		}
 		switch calls {
 		case 1:
-			if message["method"] != "initialize" {
+			if message["method"] != "initialize" || r.Header.Get("MCP-Protocol-Version") != "" {
 				t.Fatal("not initialize")
 			}
-			out := response(200, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}`)
+			out := response(200, initialiseTools)
 			out.Header.Set("Mcp-Session-Id", "test-session")
 			return out, nil
 		case 2:
-			if message["method"] != "notifications/initialized" || r.Header.Get("Mcp-Session-Id") != "test-session" {
+			if message["method"] != "notifications/initialized" || r.Header.Get("Mcp-Session-Id") != "test-session" ||
+				r.Header.Get("MCP-Protocol-Version") != protocolVersion {
 				t.Fatal("bad notification")
 			}
 			return response(202, ""), nil
 		case 3:
 			params := message["params"].(map[string]any)
 			args := params["arguments"].(map[string]any)
-			if params["name"] != "search_workflows" || args["query"] != "Skillpack" || args["limit"].(float64) != 2 {
+			if params["name"] != "search_workflows" || args["query"] != "Skillpack" || args["limit"].(float64) != 2 ||
+				r.Header.Get("MCP-Protocol-Version") != protocolVersion || r.Header.Get("Mcp-Session-Id") != "test-session" {
 				t.Fatal("unexpected tool or args")
 			}
 			return response(200, `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"data\":[{\"id\":\"id1\",\"name\":\"Skillpack\",\"active\":true,\"credential\":\"secret\"}]}"}]}}`), nil
@@ -93,7 +97,7 @@ func TestSearchFixedOperationAndRedactedOutput(t *testing.T) {
 
 type revokedAuthority struct{ count int }
 
-func (a *revokedAuthority) Authorize(context.Context) bool { a.count++; return a.count == 1 }
+func (a *revokedAuthority) Authorize(context.Context) bool { a.count++; return a.count < 3 }
 
 func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 	for _, reflected := range []bool{false, true} {
@@ -108,7 +112,7 @@ func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 			calls++
 			switch calls {
 			case 1:
-				return response(200, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}`), nil
+				return response(200, initialiseTools), nil
 			case 2:
 				return response(202, ""), nil
 			default:
@@ -122,9 +126,73 @@ func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 			}
 		}))
 		items, err := client.Search(context.Background(), "x", 1)
-		if err == nil || items != nil || len(log.events) != 2 || log.events[1] == "success" {
+		if err == nil || items != nil || calls != 3 || len(log.events) != 2 || log.events[1] == "success" {
 			t.Fatal("unsafe output accepted")
 		}
+	}
+}
+
+func TestHandshakeStopsBeforeSearchOnInvalidProtocolOrSession(t *testing.T) {
+	tests := []struct {
+		name        string
+		initial     string
+		ack         string
+		nextSession string
+		calls       int
+	}{
+		{"version", strings.Replace(initialiseTools, protocolVersion, "2024-11-05", 1), "", "", 1},
+		{"missing tool capability", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`, "", "", 1},
+		{"rotated session", initialiseTools, "", "another-session", 2},
+		{"nonempty acknowledgement", initialiseTools, "unexpected", "", 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			searcher, err := newWithTransport(authority(true), credential{}, &audit{}, roundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					out := response(200, tt.initial)
+					out.Header.Set("Mcp-Session-Id", "original-session")
+					return out, nil
+				}
+				out := response(202, tt.ack)
+				if tt.nextSession != "" {
+					out.Header.Set("Mcp-Session-Id", tt.nextSession)
+				}
+				return out, nil
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := searcher.Search(context.Background(), "fixture", 1); err == nil || calls != tt.calls {
+				t.Fatalf("expected handshake fail after %d requests, got %d: %v", tt.calls, calls, err)
+			}
+		})
+	}
+}
+
+type authorityFunc func() bool
+
+func (f authorityFunc) Authorize(context.Context) bool { return f() }
+
+func TestRevocationDuringHandshakeStopsBeforeSearch(t *testing.T) {
+	active := true
+	calls := 0
+	log := &audit{}
+	searcher, err := newWithTransport(authorityFunc(func() bool { return active }), credential{}, log, roundTrip(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return response(200, initialiseTools), nil
+		}
+		active = false
+		return response(202, ""), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := searcher.Search(context.Background(), "fixture", 1); err == nil || calls != 2 ||
+		len(log.events) != 2 || log.events[1] != "denied" {
+		t.Fatal("revocation during initialization did not stop the search")
 	}
 }
 

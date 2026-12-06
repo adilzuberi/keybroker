@@ -6,8 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"regexp"
 	"strings"
@@ -17,6 +17,7 @@ import (
 
 const endpoint = "https://n8n.adilzuberi.com/mcp-server/http"
 const maxBody = 256 << 10
+const protocolVersion = "2025-03-26"
 
 var sessionPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,256}$`)
 
@@ -87,12 +88,16 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (workflo
 		outcome = "denied"
 		return nil, errors.New("n8n authorisation unavailable")
 	}
-	initial, session, err := s.rpc(ctx, token, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "mastra-n8n-search", "version": "1.0"}}})
-	if err != nil || initial.Error != nil || len(initial.Result) == 0 {
+	initial, session, err := s.rpc(ctx, token, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": protocolVersion, "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "mastra-n8n-search", "version": "1.0"}}})
+	if err != nil || initial.Error != nil || !supportsSearchProtocol(initial.Result) {
 		return nil, errors.New("n8n handshake failed")
 	}
 	if _, _, err = s.rpc(ctx, token, session, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
 		return nil, errors.New("n8n handshake failed")
+	}
+	if !s.authority.Authorize(ctx) || !s.credentials.GrantValid(ctx) {
+		outcome = "denied"
+		return nil, errors.New("caller or grant no longer authorised")
 	}
 	result, _, err := s.rpc(ctx, token, session, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "search_workflows", "arguments": map[string]any{"query": query, "limit": limit}}})
 	if err != nil || result.Error != nil {
@@ -140,7 +145,18 @@ type rpcResponse struct {
 	Error   json.RawMessage `json:"error"`
 }
 
-func (s *Searcher) rpc(ctx context.Context, token, session string, message any) (rpcResponse, string, error) {
+func supportsSearchProtocol(raw json.RawMessage) bool {
+	var initial struct {
+		Version      string `json:"protocolVersion"`
+		Capabilities struct {
+			Tools map[string]json.RawMessage `json:"tools"`
+		} `json:"capabilities"`
+	}
+	return json.Unmarshal(raw, &initial) == nil &&
+		initial.Version == protocolVersion && initial.Capabilities.Tools != nil
+}
+
+func (s *Searcher) rpc(ctx context.Context, token, session string, message map[string]any) (rpcResponse, string, error) {
 	body, err := json.Marshal(message)
 	if err != nil {
 		return rpcResponse{}, "", errors.New("invalid request")
@@ -152,6 +168,9 @@ func (s *Searcher) rpc(ctx context.Context, token, session string, message any) 
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if message["method"] != "initialize" {
+		req.Header.Set("MCP-Protocol-Version", protocolVersion)
+	}
 	if session != "" {
 		req.Header.Set("Mcp-Session-Id", session)
 	}
@@ -160,7 +179,23 @@ func (s *Searcher) rpc(ctx context.Context, token, session string, message any) 
 		return rpcResponse{}, "", errors.New("upstream unavailable")
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusAccepted && messageIsNotification(message) {
+	sessions := response.Header.Values("Mcp-Session-Id")
+	if len(sessions) > 1 {
+		return rpcResponse{}, "", errors.New("invalid upstream session")
+	}
+	newSession := response.Header.Get("Mcp-Session-Id")
+	if newSession != "" && (!sessionPattern.MatchString(newSession) ||
+		message["method"] != "initialize" && newSession != session) {
+		return rpcResponse{}, "", errors.New("invalid upstream session")
+	}
+	if message["method"] == "notifications/initialized" {
+		if response.StatusCode != http.StatusAccepted {
+			return rpcResponse{}, "", errors.New("upstream refused notification")
+		}
+		data, err := io.ReadAll(io.LimitReader(response.Body, 1))
+		if err != nil || len(data) != 0 {
+			return rpcResponse{}, "", errors.New("invalid upstream notification")
+		}
 		return rpcResponse{}, session, nil
 	}
 	if response.StatusCode != http.StatusOK {
@@ -170,7 +205,11 @@ func (s *Searcher) rpc(ctx context.Context, token, session string, message any) 
 	if err != nil || len(data) > maxBody {
 		return rpcResponse{}, "", errors.New("invalid upstream response")
 	}
-	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || (mediaType != "application/json" && mediaType != "text/event-stream") {
+		return rpcResponse{}, "", errors.New("invalid upstream response format")
+	}
+	if mediaType == "text/event-stream" {
 		var found string
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.HasPrefix(line, "data:") {
@@ -186,20 +225,11 @@ func (s *Searcher) rpc(ctx context.Context, token, session string, message any) 
 	if json.Unmarshal(data, &result) != nil {
 		return rpcResponse{}, "", errors.New("invalid upstream response")
 	}
-	request := message.(map[string]any)
-	if requestID, ok := request["id"].(int); !ok || result.JSONRPC != "2.0" || result.ID == nil || *result.ID != requestID {
+	if requestID, ok := message["id"].(int); !ok || result.JSONRPC != "2.0" || result.ID == nil || *result.ID != requestID {
 		return rpcResponse{}, "", errors.New("invalid upstream response")
-	}
-	newSession := response.Header.Get("Mcp-Session-Id")
-	if newSession != "" && !sessionPattern.MatchString(newSession) {
-		return rpcResponse{}, "", errors.New("invalid upstream session")
 	}
 	if newSession == "" {
 		newSession = session
 	}
 	return result, newSession, nil
-}
-func messageIsNotification(message any) bool {
-	value, ok := message.(map[string]any)
-	return ok && fmt.Sprint(value["method"]) == "notifications/initialized"
 }
