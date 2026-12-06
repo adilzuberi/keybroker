@@ -49,7 +49,8 @@ func (s mastraRotationScope) valid() bool {
 // stages the key in protected custody and never returns it to a caller.
 type mastraKeyReceiver interface {
 	checkRecipient(ctx context.Context, recipient string) error
-	stageKey(ctx context.Context, recipient, operation, key string) error
+	stageKey(ctx context.Context, recipient, operation, key string) (mastraCustodyReceipt, error)
+	verifyReceipt(ctx context.Context, receipt mastraCustodyReceipt, key string) error
 }
 
 type mastraRotationState string
@@ -107,7 +108,13 @@ func (r mastraManifestRotation) run(ctx context.Context, grant RotationGrant) ma
 	if err != nil || subtle.ConstantTimeCompare([]byte(rotated), []byte(current)) != 1 {
 		return mastraRotationPending
 	}
-	if ctx.Err() != nil || r.receiver.stageKey(ctx, mastraRecipient, grant.Operation, current) != nil {
+	if ctx.Err() != nil {
+		return mastraDeliveryUnconfirmed
+	}
+	receipt, err := r.receiver.stageKey(ctx, mastraRecipient, grant.Operation, current)
+	if err != nil || receipt.Recipient != mastraRecipient || receipt.Operation != grant.Operation ||
+		receipt.SealHash == ([32]byte{}) || r.receiver.verifyReceipt(ctx, receipt, current) != nil ||
+		r.journal.confirmCustody(grant.Operation, receipt.SealHash) != nil {
 		return mastraDeliveryUnconfirmed
 	}
 	return mastraCredentialStaged

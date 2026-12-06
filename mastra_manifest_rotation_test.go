@@ -25,8 +25,9 @@ func (f rotationTestTransport) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 type rotationTestReceiver struct {
-	staged int
-	key    string
+	staged      int
+	key         string
+	unconfirmed bool
 }
 
 func (r *rotationTestReceiver) checkRecipient(_ context.Context, recipient string) error {
@@ -36,15 +37,22 @@ func (r *rotationTestReceiver) checkRecipient(_ context.Context, recipient strin
 	return nil
 }
 
-func (r *rotationTestReceiver) stageKey(ctx context.Context, recipient, operation, key string) error {
+func (r *rotationTestReceiver) stageKey(ctx context.Context, recipient, operation, key string) (mastraCustodyReceipt, error) {
 	if err := r.checkRecipient(ctx, recipient); err != nil {
-		return err
+		return mastraCustodyReceipt{}, err
 	}
 	if !rotationOperationID.MatchString(operation) {
-		return errors.New("invalid operation")
+		return mastraCustodyReceipt{}, errors.New("invalid operation")
 	}
 	r.staged++
 	r.key = key
+	return mastraCustodyReceipt{Recipient: recipient, Operation: operation, SealHash: [32]byte{1}}, nil
+}
+
+func (r *rotationTestReceiver) verifyReceipt(_ context.Context, receipt mastraCustodyReceipt, key string) error {
+	if r.unconfirmed || receipt.SealHash != ([32]byte{1}) || r.key != key {
+		return errors.New("missing or different custody receipt")
+	}
 	return nil
 }
 
@@ -60,13 +68,15 @@ func TestMastraRotationHandoff(t *testing.T) {
 	}
 	oldKey := "mnfst_" + strings.Repeat("O", 43)
 	newKey := "mnfst_" + strings.Repeat("N", 43)
-	for _, mode := range []string{"success", "lost reply", "wrong operation", "wrong key on readback", "redirect", "wrong tenant", "no attestation"} {
+	for _, mode := range []string{"success", "unconfirmed custody", "lost reply", "wrong operation", "wrong key on readback", "redirect", "wrong tenant", "no attestation"} {
 		t.Run(mode, func(t *testing.T) {
 			paths := []string{mastraTierPath, mastraRotateKeyPath, mastraReadKeyPath}
 			wantState := mastraRotationPending
 			switch mode {
 			case "success":
 				wantState = mastraCredentialStaged
+			case "unconfirmed custody":
+				wantState = mastraDeliveryUnconfirmed
 			case "lost reply", "redirect", "wrong operation":
 				paths = paths[:2]
 			case "wrong tenant":
@@ -84,7 +94,7 @@ func TestMastraRotationHandoff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			receiver := &rotationTestReceiver{}
+			receiver := &rotationTestReceiver{unconfirmed: mode == "unconfirmed custody"}
 			var seen []string
 			operator := rotationTestTransport(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Scheme != "https" || req.URL.Host != "manifest.zuberi.cc" ||
@@ -165,7 +175,7 @@ func TestMastraRotationHandoff(t *testing.T) {
 			if !slices.Equal(seen, paths) {
 				t.Fatalf("paths = %v, want %v", seen, paths)
 			}
-			if mode == "success" {
+			if mode == "success" || mode == "unconfirmed custody" {
 				if receiver.staged != 1 || receiver.key != newKey {
 					t.Fatal("replacement credential was not staged once")
 				}
@@ -179,6 +189,9 @@ func TestMastraRotationHandoff(t *testing.T) {
 				}
 				if strings.Contains(string(raw), "mnfst_") {
 					t.Fatalf("credential reached %s", name)
+				}
+				if name == "rotation" && strings.Contains(string(raw), "custody-confirmed") != (mode == "success") {
+					t.Fatal("terminal receipt did not match protected verification")
 				}
 			}
 		})

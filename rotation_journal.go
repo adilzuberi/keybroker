@@ -35,12 +35,13 @@ func (g RotationGrant) SigningMessage() []byte {
 }
 
 type rotationEntry struct {
-	Version   int    `json:"version"`
-	Operation string `json:"operation"`
-	Target    string `json:"target"`
-	Phase     string `json:"phase"`
-	Expires   int64  `json:"expires"`
-	NotBefore int64  `json:"not_before"`
+	Version        int    `json:"version"`
+	Operation      string `json:"operation"`
+	Target         string `json:"target"`
+	Phase          string `json:"phase"`
+	Expires        int64  `json:"expires"`
+	NotBefore      int64  `json:"not_before"`
+	CustodyReceipt string `json:"custody_receipt,omitempty"`
 }
 
 type RotationJournal struct {
@@ -126,7 +127,7 @@ func (j *RotationJournal) consumeGrantAt(g RotationGrant, now time.Time) error {
 	if j == nil || !rotationOperationID.MatchString(g.Operation) || g.Target != j.target || g.NotBefore < 0 || g.Expires <= g.NotBefore || g.Expires-g.NotBefore > 300 || now.Unix() < g.NotBefore || now.Unix() >= g.Expires || !ed25519.Verify(j.public, g.SigningMessage(), g.Signature) {
 		return errors.New("grant rejected")
 	}
-	return j.record(g.Operation, j.target, "grant-consumed", g.NotBefore, g.Expires, now, nil)
+	return j.record(g.Operation, j.target, "grant-consumed", g.NotBefore, g.Expires, now, nil, "")
 }
 
 // BeginRotation writes and syncs the irreversible intent exactly once. An
@@ -143,10 +144,25 @@ func (j *RotationJournal) beginRotationWithClock(operation string, clock func() 
 	if j == nil || !rotationOperationID.MatchString(operation) || clock == nil {
 		return errors.New("operation rejected")
 	}
-	return j.record(operation, j.target, "rotation-intent", 0, 0, clock(), clock)
+	return j.record(operation, j.target, "rotation-intent", 0, 0, clock(), clock, "")
 }
 
-func (j *RotationJournal) record(operation string, target [32]byte, next string, notBefore, expires int64, now time.Time, afterSync func() time.Time) error {
+func (j *RotationJournal) confirmCustody(operation string, receipt [32]byte) error {
+	if j == nil || !rotationOperationID.MatchString(operation) || receipt == ([32]byte{}) {
+		return errors.New("custody acknowledgement rejected")
+	}
+	return j.record(operation, j.target, "custody-confirmed", 0, 0, time.Now(), nil, hex.EncodeToString(receipt[:]))
+}
+
+func validCustodyHash(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	data, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(data) == value && value != hex.EncodeToString(make([]byte, 32))
+}
+
+func (j *RotationJournal) record(operation string, target [32]byte, next string, notBefore, expires int64, now time.Time, afterSync func() time.Time, custodyReceipt string) error {
 	if err := protectedDirectory(filepath.Dir(j.path)); err != nil {
 		return errors.New("journal directory rejected")
 	}
@@ -194,15 +210,25 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 			return errors.New("journal corrupt")
 		}
 		prev, exists := states[entry.Operation]
-		if entry.Phase == "grant-consumed" {
-			if exists {
+		switch entry.Phase {
+		case "grant-consumed":
+			if exists || entry.CustodyReceipt != "" {
 				return errors.New("journal corrupt")
 			}
-		} else if entry.Phase == "rotation-intent" {
-			if !exists || prev.Phase != "grant-consumed" || prev.Target != entry.Target || prev.Expires != entry.Expires || prev.NotBefore != entry.NotBefore {
+		case "rotation-intent", "custody-confirmed":
+			priorPhase := "grant-consumed"
+			if entry.Phase == "custody-confirmed" {
+				priorPhase = "rotation-intent"
+				if !validCustodyHash(entry.CustodyReceipt) {
+					return errors.New("journal corrupt")
+				}
+			} else if entry.CustodyReceipt != "" {
 				return errors.New("journal corrupt")
 			}
-		} else {
+			if !exists || prev.Phase != priorPhase || prev.Target != entry.Target || prev.Expires != entry.Expires || prev.NotBefore != entry.NotBefore {
+				return errors.New("journal corrupt")
+			}
+		default:
 			return errors.New("journal corrupt")
 		}
 		states[entry.Operation] = entry
@@ -224,10 +250,17 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 		}
 		notBefore = prev.NotBefore
 		expires = prev.Expires
+	} else if next == "custody-confirmed" {
+		if !exists || prev.Phase != "rotation-intent" || prev.Target != targetHex || !validCustodyHash(custodyReceipt) {
+			return errors.New("custody acknowledgement rejected")
+		}
+		notBefore = prev.NotBefore
+		expires = prev.Expires
 	} else {
 		return errors.New("transition rejected")
 	}
-	entry := rotationEntry{Version: 1, Operation: operation, Target: targetHex, Phase: next, NotBefore: notBefore, Expires: expires}
+	entry := rotationEntry{Version: 1, Operation: operation, Target: targetHex, Phase: next,
+		NotBefore: notBefore, Expires: expires, CustodyReceipt: custodyReceipt}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return errors.New("journal encode failed")
