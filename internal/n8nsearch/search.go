@@ -130,22 +130,75 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (workflo
 	return workflows, nil
 }
 
+// workflowVisibility requires the pinned native flag, including its exact
+// spelling. Duplicate or malformed flags must not override a hidden row.
+func workflowVisibility(raw json.RawMessage) (bool, error) {
+	const key = "availableInMCP"
+	invalid := errors.New("invalid n8n workflow visibility")
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	first, err := decoder.Token()
+	if err != nil || first != json.Delim('{') {
+		return false, invalid
+	}
+	var found, visible bool
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return false, invalid
+		}
+		name, ok := token.(string)
+		var value json.RawMessage
+		if !ok || decoder.Decode(&value) != nil {
+			return false, invalid
+		}
+		if !strings.EqualFold(name, key) {
+			continue
+		}
+		if found || name != key {
+			return false, invalid
+		}
+		switch string(value) {
+		case "true":
+			visible = true
+		case "false":
+		default:
+			return false, invalid
+		}
+		found = true
+	}
+	if !found {
+		return false, invalid
+	}
+	return visible, nil
+}
+
 func workflowPreview(raw []byte, token string, limit int) ([]Workflow, error) {
 	var data struct {
-		Data []struct {
-			ID     string          `json:"id"`
-			Name   json.RawMessage `json:"name"`
-			Active json.RawMessage `json:"active"`
-		} `json:"data"`
-		Count *int            `json:"count"`
-		Error json.RawMessage `json:"error"`
+		Data  []json.RawMessage `json:"data"`
+		Count *int              `json:"count"`
+		Error json.RawMessage   `json:"error"`
 	}
 	if json.Unmarshal(raw, &data) != nil || data.Data == nil || len(data.Data) > limit ||
 		data.Count == nil || *data.Count < len(data.Data) || len(data.Error) != 0 {
 		return nil, errors.New("invalid n8n response")
 	}
 	out := make([]Workflow, 0, len(data.Data))
-	for _, item := range data.Data {
+	for _, row := range data.Data {
+		visible, err := workflowVisibility(row)
+		if err != nil {
+			return nil, err
+		}
+		if !visible {
+			continue
+		}
+		var item struct {
+			ID     string          `json:"id"`
+			Name   json.RawMessage `json:"name"`
+			Active json.RawMessage `json:"active"`
+		}
+		if err := json.Unmarshal(row, &item); err != nil {
+			return nil, errors.New("invalid n8n workflow")
+		}
 		workflow := Workflow{ID: item.ID}
 		if !validWorkflowText(item.ID, token, 128) || json.Unmarshal(item.Name, &workflow.Name) != nil ||
 			json.Unmarshal(item.Active, &workflow.Active) != nil ||

@@ -74,7 +74,7 @@ func TestSearchFixedOperationAndRedactedOutput(t *testing.T) {
 				r.Header.Get("MCP-Protocol-Version") != protocolVersion || r.Header.Get("Mcp-Session-Id") != "test-session" {
 				t.Fatal("unexpected tool or args")
 			}
-			return response(200, `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"count":1,"data":[{"id":"id1","name":"Skillpack","active":true,"credential":"secret"}]},"content":[{"type":"text","text":"{\"data\":[{\"id\":\"id1\",\"name\":\"Skillpack\",\"active\":true,\"credential\":\"secret\"}],\"count\":1}"}]}}`), nil
+			return response(200, `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"count":1,"data":[{"id":"id1","name":"Skillpack","active":true,"availableInMCP":true,"credential":"secret"}]},"content":[{"type":"text","text":"{\"data\":[{\"id\":\"id1\",\"name\":\"Skillpack\",\"active\":true,\"availableInMCP\":true,\"credential\":\"secret\"}],\"count\":1}"}]}}`), nil
 		}
 		t.Fatal("too many calls")
 		return nil, nil
@@ -120,7 +120,7 @@ func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 				if reflected {
 					name = "synthetic-grant"
 				}
-				body, _ := json.Marshal(map[string]any{"count": 1, "data": []map[string]any{{"id": "1", "name": name, "active": true}}})
+				body, _ := json.Marshal(map[string]any{"count": 1, "data": []map[string]any{{"id": "1", "name": name, "active": true, "availableInMCP": true}}})
 				out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": string(body)}}}})
 				return response(200, string(out)), nil
 			}
@@ -133,7 +133,7 @@ func TestPostCallRevocationAndReflectedTokenAreDenied(t *testing.T) {
 }
 
 func TestWorkflowPreviewPreservesNullableFieldsAndRejectsBrokenEnvelopes(t *testing.T) {
-	raw := []byte(`{"count":3,"data":[{"id":"one","name":null,"active":null,"description":"internal fixture"}]}`)
+	raw := []byte(`{"count":3,"data":[{"id":"one","name":null,"active":null,"availableInMCP":true,"description":"internal fixture"}]}`)
 	got, err := workflowPreview(raw, "synthetic-grant", 1)
 	if err != nil || len(got) != 1 || got[0].ID != "one" || got[0].Name != nil || got[0].Active != nil {
 		t.Fatal("nullable workflow preview rejected")
@@ -149,10 +149,31 @@ func TestWorkflowPreviewPreservesNullableFieldsAndRejectsBrokenEnvelopes(t *test
 		`{"count":0,"data":[],"error":"upstream error"}`,
 		`{"count":-1,"data":[]}`,
 		`{"count":0,"data":[{"id":"one","name":null,"active":null}]}`,
-		`{"count":1,"data":[{"id":"one","active":null}]}`,
+		`{"count":1,"data":[{"id":"one","active":null,"availableInMCP":true}]}`,
 	} {
 		if _, err := workflowPreview([]byte(invalid), "synthetic-grant", 1); err == nil {
 			t.Fatal("malformed response was accepted")
+		}
+	}
+}
+
+func TestWorkflowPreviewNeverProjectsHiddenOrAmbiguousRows(t *testing.T) {
+	payload := []byte(`{"count":2,"data":[{"id":"public","name":"fixture","active":false,"availableInMCP":true},{"id":"hidden","name":"suppressed","active":true,"availableInMCP":false}]}`)
+	got, err := workflowPreview(payload, "synthetic-grant", 2)
+	if err != nil || len(got) != 1 || got[0].ID != "public" {
+		t.Fatal("hidden workflow was not excluded")
+	}
+	got, err = workflowPreview([]byte(`{"count":1,"data":[{"id":"hidden","name":"suppressed","active":true,"availableInMCP":false}]}`), "synthetic-grant", 1)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatal("hidden-only response should return an empty projection")
+	}
+	for _, flag := range []string{
+		"", `,"availableInMCP":null`, `,"availableInMCP":"true"`, `,"AvailableInMCP":true`,
+		`,"availableInMCP":false,"availableInMCP":true`,
+	} {
+		raw := []byte(`{"count":1,"data":[{"id":"unknown","name":null,"active":false` + flag + `}]}`)
+		if got, err := workflowPreview(raw, "synthetic-grant", 1); err == nil || got != nil {
+			t.Fatal("unknown or conflicting visibility was accepted")
 		}
 	}
 }

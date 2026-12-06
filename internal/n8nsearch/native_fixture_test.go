@@ -256,6 +256,47 @@ func (f fixtureClient) oauth() (clientID, token string) {
 	return client.ID, grant.Token
 }
 
+// Record how the actual native endpoint marked the two disposable rows.
+// Report no workflow IDs or raw results while diagnosing the disclosure boundary.
+func witnessNativeVisibility(t *testing.T, broker *Searcher, bearer, visibleID, hiddenID string) {
+	t.Helper()
+	out, session, err := broker.rpc(context.Background(), bearer, "", map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": map[string]any{
+			"name": "search_workflows", "arguments": map[string]any{"query": fixtureQuery, "limit": 2},
+		},
+	})
+	var result struct {
+		Structured struct {
+			Data []json.RawMessage `json:"data"`
+		} `json:"structuredContent"`
+	}
+	if err != nil || session != "" || out.Error != nil || json.Unmarshal(out.Result, &result) != nil {
+		t.Fatal("native visibility witness could not read the pinned preview")
+	}
+	var available, hidden bool
+	for _, row := range result.Structured.Data {
+		var item struct {
+			ID string `json:"id"`
+		}
+		status, err := workflowVisibility(row)
+		if err != nil || json.Unmarshal(row, &item) != nil {
+			t.Fatal("native workflow visibility flag was malformed")
+		}
+		switch {
+		case item.ID == visibleID && status:
+			available = true
+		case item.ID == hiddenID && !status:
+			hidden = true
+		default:
+			t.Fatal("native workflow visibility did not match the disposable setup")
+		}
+	}
+	if len(result.Structured.Data) != 2 || !available || !hidden {
+		t.Fatal("native search did not return both fixture visibility states")
+	}
+	t.Log("Native search returned one available and one hidden row before broker filtering.")
+}
+
 func TestDisposableNativeN8nReadOnly(t *testing.T) {
 	f := nativeFixture(t)
 	visible, hidden := f.seed()
@@ -269,6 +310,7 @@ func TestDisposableNativeN8nReadOnly(t *testing.T) {
 		response, err := f.transport.RoundTrip(request)
 		if err == nil {
 			receipts = append(receipts, response.StatusCode)
+			t.Logf("Native MCP response %d: HTTP %d", len(receipts), response.StatusCode)
 			if response.Header.Get("Mcp-Session-Id") != "" {
 				response.Body.Close()
 				return nil, errors.New("pinned n8n unexpectedly supplied a session ID")
@@ -281,7 +323,10 @@ func TestDisposableNativeN8nReadOnly(t *testing.T) {
 		t.Fatal("broker fixture setup failed")
 	}
 	results, err := broker.Search(context.Background(), fixtureQuery, 2)
-	if err != nil || len(results) != 1 || results[0].ID != visible || results[0].ID == hidden ||
+	if err != nil {
+		t.Fatalf("fixed native broker error: %v", err)
+	}
+	if len(results) != 1 || results[0].ID != visible || results[0].ID == hidden ||
 		results[0].Name == nil || *results[0].Name != fixtureVisible || results[0].Active == nil || *results[0].Active {
 		t.Fatal("exact native MCP workflow preview failed or exposed the hidden workflow")
 	}
@@ -289,6 +334,7 @@ func TestDisposableNativeN8nReadOnly(t *testing.T) {
 		!reflect.DeepEqual(log.events, []string{"attempt", "success"}) {
 		t.Fatal("unexpected native MCP receipt or broker audit")
 	}
+	witnessNativeVisibility(t, broker, bearer, visible, hidden)
 	list, session, err := broker.rpc(context.Background(), bearer, "", map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/list",
 	})
@@ -321,7 +367,7 @@ func TestDisposableNativeN8nReadOnly(t *testing.T) {
 	f.form("native OAuth grant revocation", "/mcp-oauth/revoke",
 		url.Values{"token": {bearer}, "token_type_hint": {"access_token"}, "client_id": {clientID}}, 200)
 	if items, err := broker.Search(context.Background(), fixtureQuery, 2); err == nil || items != nil ||
-		!slices.Equal(receipts, []int{200, 202, 200, 200, 401}) {
+		!slices.Equal(receipts, []int{200, 202, 200, 200, 200, 401}) {
 		t.Fatal("native n8n did not stop at the revoked-grant handshake")
 	}
 	t.Log("Native n8n displayed only one enabled inactive workflow, denied mutation capabilities, and refused the revoked read grant.")
