@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	mastraManifestOrigin = "https://manifest.zuberi.cc"
+	mastraManifestOrigin = "https://" + mastraManifestHost
 	mastraTierPath       = "/api/v1/routing/mastra-factory/header-tiers"
 	mastraReadKeyPath    = "/api/v1/agents/mastra-factory/key"
 	mastraRotateKeyPath  = "/api/v1/mastra-research/rotate-dedicated-key"
@@ -180,8 +180,7 @@ func (r mastraManifestRotation) readKey(ctx context.Context) (string, error) {
 }
 
 func (r mastraManifestRotation) exchange(ctx context.Context, method, path string, body io.Reader, out any) error {
-	if !(method == http.MethodGet && body == nil && (path == mastraTierPath || path == mastraReadKeyPath) ||
-		method == http.MethodPost && body != nil && path == mastraRotateKeyPath) {
+	if !isMastraManifestOperation(method, path, body != nil) {
 		return errManifestOperation
 	}
 	req, err := http.NewRequestWithContext(ctx, method, mastraManifestOrigin+path, body)
