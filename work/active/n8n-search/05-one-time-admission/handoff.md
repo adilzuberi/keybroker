@@ -1,0 +1,1 @@
+The dormant private handler now calls a required atomic admission port and retains only a bounded recheck for the accepted dispatch. Synthetic tests cover concurrent reused proofs, expiry, cancellation and revocation. No proof issuer, production verifier, listener or credentials were added. See [the operating specification](../../../../docs/n8n-workflow-search.md).

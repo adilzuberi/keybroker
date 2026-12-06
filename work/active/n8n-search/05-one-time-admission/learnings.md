@@ -1,0 +1,2 @@
+- The native search adapter verifies live authority several times. Consuming an opaque proof at each check would reject the admitted dispatch.
+- The broker calls the trusted atomic admission service once per dispatch. The service must share claim state across instances or invalidate old proofs after losing state.

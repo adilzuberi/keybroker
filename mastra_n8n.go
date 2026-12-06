@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,6 +19,7 @@ import (
 
 const mastraN8NSearchAction = "n8n.workflow.search"
 const maxMastraN8NFrame = 2048
+const maxMastraN8NAdmission = 30 * time.Second
 
 var (
 	mastraScopeID      = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -33,32 +35,67 @@ type MastraN8NScope struct {
 	ProjectID      string
 }
 
-// MastraN8NOwnerSessions must validate the proof for the fixed search action and
-// enrolled scope, then verify the current native Factory private owner/session
-// binding on every call, honouring the request deadline and cancellation. The
-// proof is opaque and must never appear in audit or
-// error output. A workload or session ID alone is insufficient.
+// MastraN8NOwnerSessions verifies the opaque proof for the fixed search action
+// and enrolled scope, then atomically claims it for one dispatch. Implementations
+// must share the claim boundary across all participating broker instances. They
+// must honour cancellation and must never emit the proof in errors or audit.
 type MastraN8NOwnerSessions interface {
-	AuthorizePrivateSearch(context.Context, MastraN8NScope, string) bool
+	BeginPrivateSearch(context.Context, MastraN8NScope, string) (MastraN8NAdmittedSearch, error)
+}
+
+// MastraN8NAdmittedSearch is the scoped, in-process result of one accepted
+// admission. Recheck confirms the current native Factory private owner/session
+// binding for this dispatch without using or consuming the original proof.
+type MastraN8NAdmittedSearch struct {
+	ExpiresAt time.Time
+	Recheck   func(context.Context) bool
 }
 
 // MastraN8NSearch handles a single action on a separately commissioned local
 // socket. It does not own a listener and is not part of NewDefault or ServeUnix.
 type MastraN8NSearch struct {
 	workloadUID uint32
+	scope       MastraN8NScope
+	live        MastraN8NOwnerSessions
 	search      func(context.Context, string, int) ([]n8nsearch.Workflow, error)
 }
 
 type mastraN8NAuthorization struct {
-	scope MastraN8NScope
-	live  MastraN8NOwnerSessions
+	now func() time.Time
 }
 
-type mastraN8NProofKey struct{}
+type mastraN8NAdmissionKey struct{}
+
+type mastraN8NAdmission struct {
+	once     sync.Once
+	begin    func(context.Context) (MastraN8NAdmittedSearch, error)
+	deadline time.Time
+	recheck  func(context.Context) bool
+}
 
 func (a mastraN8NAuthorization) Authorize(ctx context.Context) bool {
-	proof, ok := ctx.Value(mastraN8NProofKey{}).(string)
-	return ok && ctx.Err() == nil && a.live.AuthorizePrivateSearch(ctx, a.scope, proof)
+	state, ok := ctx.Value(mastraN8NAdmissionKey{}).(*mastraN8NAdmission)
+	if !ok || state == nil || ctx.Err() != nil {
+		return false
+	}
+	state.once.Do(func() {
+		begin := state.begin
+		state.begin = nil
+		if begin == nil {
+			return
+		}
+		admitted, err := begin(ctx)
+		now := a.now()
+		lifetime := admitted.ExpiresAt.Sub(now)
+		if err != nil || admitted.Recheck == nil || lifetime <= 0 || lifetime > maxMastraN8NAdmission {
+			return
+		}
+		// Anchor the accepted lifetime to the local monotonic clock.
+		state.deadline = now.Add(lifetime)
+		state.recheck = admitted.Recheck
+	})
+	return state.recheck != nil && ctx.Err() == nil && a.now().Before(state.deadline) &&
+		state.recheck(ctx) && ctx.Err() == nil && a.now().Before(state.deadline)
 }
 
 // NewMastraN8NSearch prepares a disabled-until-wired private handler. The workload
@@ -74,11 +111,11 @@ func NewMastraN8NSearch(workloadUID uint32, scope MastraN8NScope, live MastraN8N
 		!mastraScopeID.MatchString(scope.ProjectID) || live == nil || credentials == nil || audit == nil || audit.path == "" {
 		return nil, errMastraN8NPolicy
 	}
-	search, err := n8nsearch.New(mastraN8NAuthorization{scope, live}, credentials, mastraN8NAudit{audit})
+	search, err := n8nsearch.New(mastraN8NAuthorization{now: time.Now}, credentials, mastraN8NAudit{audit})
 	if err != nil {
 		return nil, errMastraN8NPolicy
 	}
-	return &MastraN8NSearch{workloadUID: workloadUID, search: search.Search}, nil
+	return &MastraN8NSearch{workloadUID: workloadUID, scope: scope, live: live, search: search.Search}, nil
 }
 
 type mastraN8NAudit struct{ sink *JSONLAudit }
@@ -117,7 +154,7 @@ func (m *MastraN8NSearch) ServeConnection(ctx context.Context, conn *net.UnixCon
 		return
 	}
 	defer conn.Close()
-	if m == nil || m.search == nil {
+	if m == nil || m.search == nil || m.live == nil {
 		return
 	}
 	uid, err := peerUID(conn)
@@ -138,10 +175,14 @@ func (m *MastraN8NSearch) serve(ctx context.Context, stream io.ReadWriter) {
 	reader := bufio.NewReaderSize(stream, maxMastraN8NFrame)
 	frame, err := reader.ReadSlice('\n')
 	req, valid := parseMastraN8NRequest(frame)
-	if err != nil || !valid || ctx.Err() != nil {
+	if err != nil || !valid || ctx.Err() != nil || m.live == nil {
 		response.Error = "private search unavailable"
 	} else {
-		authorized := context.WithValue(ctx, mastraN8NProofKey{}, req.SessionProof)
+		proof := req.SessionProof
+		state := &mastraN8NAdmission{begin: func(ctx context.Context) (MastraN8NAdmittedSearch, error) {
+			return m.live.BeginPrivateSearch(ctx, m.scope, proof)
+		}}
+		authorized := context.WithValue(ctx, mastraN8NAdmissionKey{}, state)
 		rows, err := m.search(authorized, req.Query, req.Limit)
 		if err != nil || ctx.Err() != nil {
 			response.Error = "private search unavailable"

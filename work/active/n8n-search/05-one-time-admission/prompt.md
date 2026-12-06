@@ -1,0 +1,1 @@
+Keep the disabled handler and make the scope proof usable exactly once for admission. Rechecks in the same search use only the trusted internal handle and bounded expiry. Preserve audit-before-admission, peer checks and the public health surface. Test concurrent replay and revocation without a live issuer or n8n credential.
