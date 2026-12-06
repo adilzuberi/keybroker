@@ -102,7 +102,9 @@ func (s *mastraFileCustody) stageKey(ctx context.Context, recipient, operation, 
 	if _, err := rand.Read(nonce); err != nil {
 		return mastraCustodyReceipt{}, errMastraCustody
 	}
-	packet := s.cipher.Seal(nonce, nonce, []byte(key), mastraCustodyBinding(recipient, operation))
+	plaintext := []byte(key)
+	defer clear(plaintext)
+	packet := s.cipher.Seal(nonce, nonce, plaintext, mastraCustodyBinding(recipient, operation))
 	// A crash can leave an incomplete ciphertext. An incomplete record fails
 	// authentication and remains fenced for operator reconciliation.
 	file, err := root.OpenFile(operation+".sealed", os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
@@ -148,6 +150,7 @@ func (s *mastraFileCustody) verifyReceipt(ctx context.Context, receipt mastraCus
 	}
 	nonceSize := s.cipher.NonceSize()
 	actual, err := s.cipher.Open(nil, packet[:nonceSize], packet[nonceSize:], mastraCustodyBinding(receipt.Recipient, receipt.Operation))
+	defer clear(actual)
 	if err != nil || subtle.ConstantTimeCompare(actual, []byte(key)) != 1 || ctx.Err() != nil {
 		return errMastraCustody
 	}
