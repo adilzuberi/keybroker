@@ -57,14 +57,18 @@ func (s *mastraFileCustody) open(ctx context.Context, recipient string) (*os.Roo
 		root.Close()
 		return nil, nil, errMastraCustody
 	}
-	opened, openedErr := dir.Stat()
-	current, currentErr := os.Lstat(s.path)
-	if openedErr != nil || currentErr != nil || !os.SameFile(opened, current) || protectedDirectory(s.path) != nil {
+	if !s.matchesDirectory(dir) {
 		dir.Close()
 		root.Close()
 		return nil, nil, errMastraCustody
 	}
 	return root, dir, nil
+}
+
+func (s *mastraFileCustody) matchesDirectory(dir *os.File) bool {
+	opened, openedErr := dir.Stat()
+	current, currentErr := os.Lstat(s.path)
+	return openedErr == nil && currentErr == nil && os.SameFile(opened, current) && protectedDirectory(s.path) == nil
 }
 
 func (s *mastraFileCustody) checkRecipient(ctx context.Context, recipient string) error {
@@ -108,7 +112,7 @@ func (s *mastraFileCustody) stageKey(ctx context.Context, recipient, operation, 
 	n, writeErr := file.Write(packet)
 	syncErr := file.Sync()
 	closeErr := file.Close()
-	if n != len(packet) || writeErr != nil || syncErr != nil || closeErr != nil || dir.Sync() != nil {
+	if n != len(packet) || writeErr != nil || syncErr != nil || closeErr != nil || dir.Sync() != nil || !s.matchesDirectory(dir) {
 		return mastraCustodyReceipt{}, errMastraCustody
 	}
 	return mastraCustodyReceipt{Recipient: recipient, Operation: operation, SealHash: sha256.Sum256(packet)}, nil
@@ -148,7 +152,8 @@ func (s *mastraFileCustody) verifyReceipt(ctx context.Context, receipt mastraCus
 		return errMastraCustody
 	}
 	stored, err := root.Lstat(receipt.Operation + ".sealed")
-	if err != nil || !os.SameFile(info, stored) || stored.Mode() != info.Mode() || stored.Size() != info.Size() {
+	if err != nil || !os.SameFile(info, stored) || stored.Mode() != info.Mode() || stored.Size() != info.Size() ||
+		!s.matchesDirectory(dir) {
 		return errMastraCustody
 	}
 	return nil

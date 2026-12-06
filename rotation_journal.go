@@ -273,6 +273,9 @@ func (j *RotationJournal) record(operation string, target [32]byte, next string,
 	if err = f.Sync(); err != nil {
 		return errors.New("journal sync failed")
 	}
+	if err := validateRotationFile(j.path, f); err != nil {
+		return errors.New("journal path changed after sync")
+	}
 	// The synced intent remains a fence even when the grant expires during I/O.
 	// A real adapter must recheck its own trusted clock immediately before use.
 	if next == "rotation-intent" {

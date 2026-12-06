@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,5 +73,31 @@ func TestMastraCustodySealsAndConfirmsExactRecipientAndKey(t *testing.T) {
 	}
 	if reopened.verifyReceipt(ctx, receipt, key) == nil {
 		t.Fatal("tampered custody record accepted")
+	}
+}
+
+func TestMastraCustodyWireVector(t *testing.T) {
+	dir := testDir(t)
+	var wrap [32]byte
+	for index := range wrap {
+		wrap[index] = byte(index)
+	}
+	custody, err := newMastraFileCustody(dir, wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shared synthetic format vector. The real writer always uses a random nonce.
+	const vector = "a0a1a2a3a4a5a6a7a8a9aaab8b761a5e31947ac71a1dffab7f02b8a608d42168eacf3a14e4765efe07d30d79aa0e3f87d75a2b4527e47cb07102fb813ff908f41710b18a78c9e37354216b171e"
+	packet, err := hex.DecodeString(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const operation = "12345678-1234-4234-8234-123456789abc"
+	if err := os.WriteFile(filepath.Join(dir, operation+".sealed"), packet, 0600); err != nil {
+		t.Fatal(err)
+	}
+	receipt := mastraCustodyReceipt{Recipient: mastraRecipient, Operation: operation, SealHash: sha256.Sum256(packet)}
+	if err := custody.verifyReceipt(context.Background(), receipt, "mnfst_"+strings.Repeat("x", 43)); err != nil {
+		t.Fatal(err)
 	}
 }
