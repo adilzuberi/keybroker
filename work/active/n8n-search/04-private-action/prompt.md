@@ -1,0 +1,1 @@
+Trace Factory owner and Unix identity boundaries. Expose one private search handler that reuses the proven provider, custody and audit, and requires enrolled kernel peer identity and current trusted session authorization. Qualify with synthetic requests. Keep the public health broker, OAuth grant, host, and production inactive.

@@ -1,0 +1,2 @@
+- Factory keeps the live private-session check inside its own process. Neither the health broker's same-UID check nor research approval messages perform that check for another service.
+- Project and owner pins can stay out of request data. The separate workload still needs an independently verifiable live session proof.
